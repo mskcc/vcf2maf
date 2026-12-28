@@ -411,9 +411,9 @@ my ( %remap );
 if( $remap_chain ) {
     warn "STATUS: Running liftOver...\n" if( $verbose );
 
-    # Make a BED file from the VCF, run liftOver on it, and create a hash mapping old to new loci
-    `grep -v ^# '$input_vcf' | cut -f1,2 | awk '{OFS="\\t"; print \$1,\$2-1,\$2,\$1":"\$2}' > '$tmp_dir/$input_name.bed'`;
-    %remap = map{chomp; my @c=split("\t"); ($c[3], "$c[0]:$c[2]")}`'$liftover' '$tmp_dir/$input_name.bed' '$remap_chain' /dev/stdout /dev/null 2> /dev/null`;
+    # Make a BED file from the VCF, run liftOver on it, and create a hash mapping old to new loci and strand
+    `grep -v ^# '$input_vcf' | cut -f1,2 | awk '{OFS="\\t"; print \$1,\$2-1,\$2,\$1":"\$2,0,"+"}' > '$tmp_dir/$input_name.bed'`;
+    %remap = map{chomp; my @c=split("\t"); ($c[3], [@c[0,2,5]])}`'$liftover' '$tmp_dir/$input_name.bed' '$remap_chain' /dev/stdout /dev/null 2> /dev/null`;
     unlink( "$tmp_dir/$input_name.bed" );
 
     # Create a new VCF in the temp folder, with remapped loci on which we'll run annotation
@@ -430,7 +430,8 @@ if( $remap_chain ) {
             if( defined $remap{$locus} ) {
                 # Retain original variant under INFO, so we can append it later to the output MAF
                 $cols[7] = ( !$cols[7] or $cols[7] eq "." ? "" : "$cols[7];" ) . "REMAPPED_POS=" . join( ":", @cols[0,1,3,4] );
-                @cols[0,1] = split( ":", $remap{$locus} );
+                ( @cols[0,1], my $strand ) = @{$remap{$locus}};
+                FixReverseStrand( \@cols, $samtools, $ref_fasta ) if( $strand eq "-" );
                 $remap_vcf_fh->print( join( "\t", @cols ), "\n" );
             }
             else {
@@ -1079,6 +1080,59 @@ sub GetVariantClassification {
     return "Targeted_Region";
 }
 
+# Rewrite the columns of a VCF line, whose POS was lifted over to the reverse strand of a new assembly
+sub FixReverseStrand {
+    my ( $cols_ref, $samtools, $ref_fasta ) = @_;
+    my @alleles = ( $cols_ref->[3], split( /,/, $cols_ref->[4] ));
+
+    # Reverse complement all alleles, except for symbolic alleles, breakends, or "*"
+    my @idx = grep{$alleles[$_] =~ m/^[A-Z]+$/i} ( 0..$#alleles );
+    foreach( @alleles[@idx] ) {
+        $_ = reverse( uc( $_ ));
+        tr/ACGTRYKMBVDH/TGCAYRMKVBHD/;
+    }
+
+    # The lifted locus is where REF ends, so figure out where it starts
+    my $pos = $cols_ref->[1] - length( $alleles[0] ) + 1;
+
+    # The bp that prefixed each indel is now its suffix. So trim suffixed bps that are identical between
+    # alleles, and prefix them with bps from the new reference, which also left-aligns the indel
+    my %lengths = map{( length( $_ ), 1 )} @alleles[@idx];
+    my $flank = "";
+    while( scalar( keys %lengths ) > 1 and !grep{substr( $_, -1 ) ne substr( $alleles[0], -1 )} @alleles[@idx] ) {
+        if( grep{length( $_ ) == 1} @alleles[@idx] ) {
+            unless( $flank ) {
+                my $region = $cols_ref->[0] . ":" . ( $pos > 100 ? $pos - 100 : 1 ) . "-" . ( $pos + length( $alleles[0] ) - 1 );
+                ( undef, my @bps ) = map{chomp; uc} `'$samtools' faidx '$ref_fasta' '$region'`;
+                # Quit if REF doesn't match the new reference, or if there are no more bps to its left
+                $flank = join( "", @bps );
+                last unless( $flank =~ s/$alleles[0]$// and $flank );
+            }
+            my $bp = chop( $flank );
+            $_ = $bp . $_ foreach( @alleles[@idx] );
+            --$pos;
+        }
+        chop( $_ ) foreach( @alleles[@idx] );
+    }
+    @{$cols_ref}[1,3,4] = ( $pos, $alleles[0], join( ",", @alleles[1..$#alleles] ));
+
+    # Strelka, CaVEMan, and SomaticSniper count reads per base, so complement those bases too
+    if( defined $cols_ref->[8] ) {
+        my @format_keys = split( /:/, $cols_ref->[8] );
+        my ( $bcount_idx ) = grep{$format_keys[$_] eq "BCOUNT"} ( 0..$#format_keys );
+        m/^([ACGT]U|[FR][ACGT]Z)$/ and tr/ACGT/TGCA/ foreach( @format_keys );
+        $cols_ref->[8] = join( ":", @format_keys );
+        foreach( @{$cols_ref}[9..$#{$cols_ref}] ) {
+            last unless( defined $bcount_idx );
+            my @values = split( /:/, $_ );
+            $values[$bcount_idx] = join( ",", reverse( split( /,/, $values[$bcount_idx] ))) if( defined $values[$bcount_idx] );
+            $_ = join( ":", @values );
+        }
+    }
+
+    return 1;
+}
+
 # Fix the AD and DP fields, given data from a FORMATted genotype string
 sub FixAlleleDepths {
     my ( $alleles_ref, $var_allele_idx, $fmt_info_ref ) = @_;
@@ -1288,7 +1342,7 @@ Version of offline cache to use with VEP (e.g. 75, 91, 112) [Default: Installed 
 
 =item B<--remap-chain>=I<REMAP_CHAIN>
 
-Chain file to remap variants to a different assembly before running VEP
+Chain file to remap variants to the assembly of --ref-fasta before running VEP
 
 =item B<--man>
 
